@@ -8,8 +8,8 @@ mod utils;
 
 use anyhow::Result;
 use cli::Args;
-use futures_util::StreamExt;
-use std::io::Write;
+use futures_util::StreamExt as _;
+use std::io::Write as _;
 use tracing::{Level, debug, info};
 use tracing_subscriber::EnvFilter;
 

@@ -227,14 +227,16 @@ impl<'a> Scope<'a> {
 			if panel < 2 {
 				continue;
 			}
-			let mut canvas = TextCanvas::new(width as i32, (panel - 1) as i32);
+			let mut canvas = TextCanvas::new(width.try_into()?, (panel - 1).try_into()?);
 			let mut previous = None;
 			for (x, &value) in levels.iter().enumerate() {
 				let left = levels.get(x.wrapping_sub(1)).copied().unwrap_or(value);
 				let right = levels.get(x + 1).copied().unwrap_or(value);
 				let level = (value.mul_add(2., left) + right) * 0.25;
+				#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 				let y = canvas.h() - (level.clamp(0., 1.) * canvas.h() as f32).round() as i32;
-				canvas.stroke_line(x as i32, previous.replace(y).unwrap_or(y), x as i32, y);
+				let x = i32::try_from(x)?;
+				canvas.stroke_line(x, previous.replace(y).unwrap_or(y), x, y);
 			}
 			let ink = match index {
 				Some(0) => TEAL,

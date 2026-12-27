@@ -1,7 +1,7 @@
 use crate::music::{self, HOPS};
 use anyhow::Result;
 use dungeonctl::pattern::PULSE_INTERVAL;
-use futures_util::{Stream, StreamExt, future::Either};
+use futures_util::{Stream, StreamExt as _, future::Either};
 use pulselink_pattern::PulseInterval;
 use pulselink_protocol::coyote::v3::encode_interval;
 use std::time::Instant;
@@ -99,7 +99,10 @@ pub(crate) fn frames<'a>(
 		let interval =
 			(music * u32::from(period.get()) + accent * u32::from(ms) + total / 2) / total;
 		let amplitude = music + ((100 - music) * accent + 50) / 100;
-		Ok((PulseInterval::new(interval as u16)?, amplitude as u8))
+		Ok((
+			PulseInterval::new(interval.try_into()?)?,
+			amplitude.try_into()?,
+		))
 	};
 	let blend = move |mut channels: [Wave; 2], points: &[(u16, u8)]| -> Result<[Wave; 2]> {
 		for (_, channel) in args.outputs(channels.each_mut()) {

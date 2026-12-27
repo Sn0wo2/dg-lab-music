@@ -1,6 +1,6 @@
 use super::{Coyote, Session, Target};
 use crate::Args;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use pulselink_protocol::socket::v4::{
 	AppEvent, AppMessage, ClearOperate, OperationEndReason, RpcRequest,
 };

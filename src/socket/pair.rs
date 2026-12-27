@@ -1,9 +1,9 @@
 use super::{Session, Transport};
 use crate::Args;
-use anyhow::{Context, Result, bail, ensure};
-use futures_util::StreamExt;
+use anyhow::{Context as _, Result, bail, ensure};
+use futures_util::StreamExt as _;
 use pulselink_protocol::socket::v4::RelayFrame;
-use std::{collections::HashMap, io::Write, net::Ipv4Addr, time::Duration};
+use std::{collections::HashMap, io::Write as _, net::Ipv4Addr, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
 use tokio_stream::StreamMap;
 use tokio_tungstenite::{connect_async_with_config, tungstenite::protocol::WebSocketConfig};

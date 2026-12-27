@@ -5,9 +5,9 @@ use std::{
 	time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use dungeonctl::pattern::PULSE_INTERVAL;
-use futures_util::{SinkExt, Stream, StreamExt, stream};
+use futures_util::{SinkExt as _, Stream, StreamExt as _, stream};
 use pulselink_pattern::{FRAME_DURATION, FRAME_DURATION_MS};
 use pulselink_protocol::socket::v4::{
 	ActionType, AppMessage, DeviceOperate, OperateValue, PulseFrameWire, RelayFrame, RemoteDevice,
@@ -153,7 +153,7 @@ impl Session {
 						debug!("Rejected LAN handshake");
 						continue;
 					};
-					let id = Uuid::new_v4().simple().to_string()[..8].to_owned();
+					let id = format!("{:08x}", Uuid::new_v4().as_fields().0);
 					for frame in [
 						RelayFrame::Hello { client_id: id.clone() },
 						RelayFrame::ControllerAttached { client_id: self.tid.clone() },

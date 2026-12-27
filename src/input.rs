@@ -5,7 +5,7 @@ use std::{
 	time::Instant,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use clap::ValueEnum;
 use inputs::{
 	Button, Event, EventDisposition, EventKind, EventKinds, GrabMode, Listener, PhysicalKey,
@@ -78,7 +78,7 @@ impl Pulse {
 			],
 		};
 		for (_, level) in &mut points {
-			*level = ((u16::from(*level) * u16::from(peak) + 50) / 100) as u8;
+			*level = u8::try_from((u16::from(*level) * u16::from(peak) + 50) / 100).unwrap_or(100);
 		}
 		points
 	}
@@ -94,16 +94,13 @@ impl FromStr for Binding {
 			.split_once('=')
 			.ok_or_else(|| anyhow::anyhow!("Use F8=tap or MouseLeft=double"))?;
 		let trigger = if let Some(button) = name.strip_prefix("Mouse") {
-			Trigger::Mouse(serde_json::from_value(button.into()).map_err(|_| {
-				anyhow::anyhow!(
-					"Expected MouseLeft, MouseRight, MouseMiddle, MouseBack or MouseForward"
-				)
-			})?)
+			Trigger::Mouse(serde_json::from_value(button.into()).context(
+				"Expected MouseLeft, MouseRight, MouseMiddle, MouseBack or MouseForward",
+			)?)
 		} else {
 			Trigger::Key(PhysicalKey::Code(
-				serde_json::from_value(name.into()).map_err(|_| {
-					anyhow::anyhow!("Expected a physical key such as F8, Space, KeyA or Digit1")
-				})?,
+				serde_json::from_value(name.into())
+					.context("Expected a physical key such as F8, Space, KeyA or Digit1")?,
 			))
 		};
 		Ok(Self(
@@ -156,11 +153,9 @@ pub(crate) fn listen(args: &crate::Args) -> Result<Option<(Listener, Presses)>> 
 					held.remove(&key);
 				} else if held.insert(key) {
 					drop(held);
-					let _ = tx.send(Some((
-						Instant::now(),
-						pulse,
-						matches!(key, Trigger::Mouse(_)),
-					)));
+					tx.send_modify(|event| {
+						*event = Some((Instant::now(), pulse, matches!(key, Trigger::Mouse(_))))
+					});
 				}
 			}
 			EventDisposition::Pass

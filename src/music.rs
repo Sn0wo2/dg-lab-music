@@ -1,15 +1,15 @@
 use std::time::Instant;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use clap::ValueEnum;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use dasp_signal::Signal;
+use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
+use dasp_signal::Signal as _;
 use dungeonctl::{
 	core::StereoValue,
 	pattern::{AudioPatternRange, PULSE_INTERVAL, Sample, StereoFrame, StereoPattern},
 };
-use futures_util::{Stream, StreamExt};
-use pitch_detection::detector::{PitchDetector, mcleod::McLeodDetector};
+use futures_util::{Stream, StreamExt as _};
+use pitch_detection::detector::{PitchDetector as _, mcleod::McLeodDetector};
 use pulselink_pattern::{PulseIntensity, PulseInterval};
 use resonant_analysis::{LoudnessAnalyser, onset::OnsetDetector};
 use spectrum_analyzer::{FrequencyLimit, samples_fft_to_spectrum, windows::hann_window};
@@ -83,7 +83,10 @@ pub(crate) fn capture(
 		device.default_output_config()?
 	};
 	let description = device.description()?;
-	let rate = config.sample_rate() as usize;
+	let sample_rate = config.sample_rate();
+	let rate = usize::try_from(sample_rate)?;
+	#[expect(clippy::cast_precision_loss)]
+	let rate_hz = sample_rate as f32;
 	let channels = config.channels() as usize;
 	ensure!(rate >= 8000 && channels > 0, "Invalid audio device format");
 	info!(
@@ -96,7 +99,7 @@ pub(crate) fn capture(
 	);
 
 	// 每个脉冲周期收集一块音频。
-	let per_second = 1000 / PULSE_INTERVAL.as_millis() as usize;
+	let per_second = 1000 / usize::try_from(PULSE_INTERVAL.as_millis())?;
 	// 每块帧数 = 采样率 ÷ 每秒块数。容量向上取整，实际帧数按余数调整。
 	let capacity = rate.div_ceil(per_second);
 	let mut remainder = 0;
@@ -148,7 +151,9 @@ pub(crate) fn capture(
 	stream.play()?;
 
 	let waveform = args.waveform;
-	let oscillator = || dasp_signal::rate(per_second as f64).const_hz(f64::from(args.wave_rate));
+	let oscillator = || {
+		dasp_signal::rate(PULSE_INTERVAL.as_secs_f64().recip()).const_hz(f64::from(args.wave_rate))
+	};
 	let mut sine = oscillator().sine();
 	let mut saw = oscillator().saw();
 	let mut square = oscillator().square();
@@ -157,22 +162,24 @@ pub(crate) fn capture(
 	let layered = !matches!(mode, Mode::Rhythm | Mode::Spatial);
 	// 至少保留两个周期，才能识别音域下限的音符。
 	let (floor, ceiling) = match mode {
-		Mode::Guitar => (75_f32, 1350_f32),
-		Mode::Vocal => (75., 1050.),
-		Mode::Piano => (40., 4200.),
-		_ => (165., 1800.),
+		Mode::Guitar => (75_u16, 1350_f32),
+		Mode::Vocal => (75, 1050.),
+		Mode::Piano => (40, 4200.),
+		_ => (165, 1800.),
 	};
 	let size = (2 * capacity)
-		.max((2. * rate as f32 / floor).ceil() as usize)
+		.max((2 * rate).div_ceil(usize::from(floor)))
 		.next_power_of_two();
 	ensure!(size <= 32768, "Sample rate exceeds FFT size limit");
+	let floor = f32::from(floor);
 	let mut history = [vec![0.; size], vec![0.; size]];
 	let mut pitch = layered.then(|| McLeodDetector::new(size, size / 2));
 	let loudness = LoudnessAnalyser::new();
 	// 短窗找鼓点，长窗分辨音高。
 	let window = capacity.next_power_of_two() / 2;
 	let hop = window / 4;
-	let detector = OnsetDetector::new(rate as f32)
+	let window_samples = f32::from(u16::try_from(window)?);
+	let detector = OnsetDetector::new(rate_hz)
 		.with_window_size(window)
 		.with_hop_size(hop);
 	let mut last = Instant::now();
@@ -235,12 +242,12 @@ pub(crate) fn capture(
 				.any(|event| {
 					// 忽略稳态长音的微小频谱波动。
 					event.sample_index + window + hop > size - chunk.len()
-						&& event.strength > window as f32 * rms * 0.1
+						&& event.strength > window_samples * rms * 0.1
 				});
 			let spectrum = samples_fft_to_spectrum(
 				&hann_window(buf),
-				rate as u32,
-				FrequencyLimit::range(40., 8000_f32.min(rate as f32 / 2.)),
+				sample_rate,
+				FrequencyLimit::range(40., 8000_f32.min(rate_hz / 2.)),
 				None,
 			)?;
 			let dominant = spectrum.max().0.val();
@@ -288,6 +295,7 @@ pub(crate) fn capture(
 		}
 
 		// 波形只衰减音乐强度。左右交替时，两路使用互补的包络。
+		#[expect(clippy::cast_possible_truncation)]
 		let envelope = match waveform {
 			Waveform::Direct => 1.,
 			Waveform::Sine | Waveform::Alternate => 1_f64.midpoint(sine.next()),
@@ -317,9 +325,11 @@ pub(crate) fn capture(
 			let max_hz = PulseInterval::MIN.to_hz();
 			let hz =
 				5. * (max_hz / 5.).powf(f64::from(sample.frequency)) * f64::from(density) / 100.;
+			#[expect(clippy::cast_possible_truncation)]
+			let intensity = (100. * sample.amplitude).round() as u8;
 			*out = (
 				PulseInterval::from_hz(hz.min(max_hz))?,
-				PulseIntensity::new((100. * sample.amplitude).round() as u8)?.get(),
+				PulseIntensity::new(intensity)?.get(),
 			);
 		}
 		trace!(?output, age_us = time.elapsed().as_micros(), "Audio pulses");

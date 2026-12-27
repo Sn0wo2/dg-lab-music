@@ -4,7 +4,7 @@ use crate::{
 	utils::Channel,
 };
 use clap::Parser;
-use std::{io::IsTerminal, net::Ipv4Addr};
+use std::{io::IsTerminal as _, net::Ipv4Addr};
 use tracing::Level;
 use url::Url;
 
