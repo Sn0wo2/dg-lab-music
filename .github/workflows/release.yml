@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release (e.g. 0.1.1)
+        required: true
+        type: string
+      snapshot:
+        description: Build a snapshot without bumping, tagging, or publishing
+        type: boolean
+      chocolatey_only:
+        description: Push the existing release's Chocolatey package
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.snapshot && format('snapshot-{0}', github.ref) || 'publish' }}
+  cancel-in-progress: ${{ inputs.snapshot == true }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    if: ${{ !inputs.chocolatey_only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      skip: ${{ steps.release.outputs.skip }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.tag.outputs.sha || steps.release.outputs.sha }}
+      has_binaries: ${{ steps.metadata.outputs.has_binaries }}
+    steps:
+      - uses: Sn0wo2/actions/release-prepare@v1
+        id: release
+        with:
+          version: ${{ inputs.version || github.ref_name }}
+          snapshot: ${{ inputs.snapshot }}
+
+      - uses: dtolnay/rust-toolchain@v1
+        if: steps.release.outputs.skip != 'true'
+        with:
+          toolchain: stable
+          components: clippy,rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.release.outputs.skip != 'true'
+        with:
+          shared-key: check
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      - uses: taiki-e/install-action@v2
+        if: &bump ${{ !inputs.snapshot && steps.release.outputs.skip != 'true' }}
+        with:
+          tool: cargo-edit
+
+      - name: Sync workspace version
+        if: *bump
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          cargo set-version --workspace "$VERSION"
+
+      - name: Collect release metadata
+        id: metadata
+        if: steps.release.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          VERIFY_VERSION: ${{ !inputs.snapshot }}
+        run: |
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          jq -r --arg version "$VERSION" --argjson verify "$VERIFY_VERSION" '
+            [.packages[] | {version, features, bin: any(.targets[].kind[]; . == "bin"), crate: (.publish == null or any(.publish[]; . == "crates-io"))}]
+            | if $verify and any(.[]; (.bin or .crate) and .version != $version)
+              then error("Expected released packages to have version \($version)")
+              else "has_features=\(any(.[]; .features | length > 0))", "has_binaries=\(any(.[]; .bin))"
+              end
+          ' <<< "$metadata" >> "$GITHUB_OUTPUT"
+
+      - uses: Sn0wo2/actions/reuse-ci@v1
+        id: ci
+        if: steps.release.outputs.skip != 'true'
+        with:
+          workflow: ci.yml
+
+      - name: Install ALSA headers for CPAL checks
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+
+      - name: Check the release candidate
+        if: &check steps.release.outputs.skip != 'true' && steps.ci.outputs.reused != 'true'
+        run: |
+          cargo fmt-check
+          cargo lint
+          cargo test-ws
+          if [[ '${{ steps.metadata.outputs.has_features }}' == true ]]; then
+            cargo check-ws
+            cargo check-no-default
+            cargo test-all-features
+            cargo test-no-default
+          fi
+          cargo doc-all
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        if: *check
+
+      - uses: Sn0wo2/actions/release-tag@v1
+        id: tag
+        if: *bump
+        with:
+          version: ${{ steps.release.outputs.version }}
+          paths: "*Cargo.toml Cargo.lock"
+
+  snapshot:
+    needs: prepare
+    if: >-
+      !cancelled() && inputs.snapshot && needs.prepare.result == 'success' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/build
+
+      - uses: Sn0wo2/actions/release@v1
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          binaries: ${{ needs.prepare.outputs.has_binaries }}
+          skip: ${{ needs.prepare.outputs.has_binaries != 'true' && 'chocolatey,scoop,winget' || '' }}
+
+  release:
+    needs: prepare
+    if: >-
+      !cancelled() && !inputs.snapshot && needs.prepare.result == 'success' &&
+      needs.prepare.outputs.skip != 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - *checkout
+      - uses: ./.github/actions/build
+
+      - uses: Sn0wo2/actions/release@v1
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          publish: true
+          binaries: ${{ needs.prepare.outputs.has_binaries }}
+          skip: ${{ needs.prepare.outputs.has_binaries == 'true' && 'validate' || 'validate,chocolatey,scoop,winget' }}
+          scoop-token: ${{ secrets.SCOOP_TOKEN }}
+          winget-token: ${{ secrets.WINGET_TOKEN }}
+          chocolatey-api-key: ${{ secrets.CHOCOLATEY_API_KEY }}
+
+  chocolatey:
+    if: ${{ inputs.chocolatey_only && !inputs.snapshot }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: Sn0wo2/actions/chocolatey-push@v1
+        with:
+          version: ${{ inputs.version }}
+          api-key: ${{ secrets.CHOCOLATEY_API_KEY }}

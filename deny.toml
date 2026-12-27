@@ -1,0 +1,21 @@
+[graph]
+all-features = true
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "MPL-2.0", "Unicode-3.0", "Unlicense", "Zlib", "0BSD", "ISC"]
+
+exceptions = [
+    { crate = "ansi_colours@1.2.3", allow = ["LGPL-3.0-or-later"] },
+    { crate = "trexa@0.5.0", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "veynu@0.5.0", allow = ["LicenseRef-MITNC-1.0"] },
+]
+
+[[licenses.clarify]]
+crate = "trexa@0.5.0"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "LICENSE", hash = 0x1768be1e }]
+
+[[licenses.clarify]]
+crate = "veynu@0.5.0"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "LICENSE", hash = 0x79f0c5b6 }]
