@@ -97,6 +97,7 @@ jobs:
       - name: Check the release candidate
         if: &check steps.release.outputs.skip != 'true' && steps.ci.outputs.reused != 'true'
         run: |
+          bash .cargo/opentui.sh linux-x64
           cargo fmt-check
           cargo lint
           cargo test-ws

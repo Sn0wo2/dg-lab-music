@@ -9,90 +9,68 @@ use dungeonctl::{
 };
 use futures_util::{Stream, StreamExt};
 use pulselink_pattern::PulseInterval;
-use pulselink_protocol::coyote::v3::encode_interval;
 use realfft::RealFftPlanner;
+use resonant_analysis::{LoudnessAnalyser, pitch::YinEstimator, spectral::spectral_centroid};
+use resonant_core::window;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::info;
+use tracing::{debug, info, trace};
+
+pub(crate) const HOPS: usize = 10;
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
 pub(crate) enum Mode {
+	Guitar,
+	Piano,
+	Vocal,
+	Layered,
 	Rhythm,
 	Spatial,
 }
 
-pub(crate) struct Frame {
-	pub(crate) time: Instant,
-	pub(crate) channels: [Wave; 2],
-	pub(crate) complete: bool,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Wave {
-	periods: [PulseInterval; 4],
-	amplitudes: [u8; 4],
-}
-
-impl Wave {
-	const SILENT: Self = Self {
-		periods: [PulseInterval::MIN; 4],
-		amplitudes: [0; 4],
-	};
-
-	pub(crate) fn v2(self, fresh: usize) -> Option<[u8; 3]> {
-		let mut weights = self.amplitudes.map(u32::from);
-		for weight in weights.iter_mut().take(4_usize.saturating_sub(fresh)) {
-			*weight = 0;
-		}
-		let total: u32 = weights.iter().sum();
-		let z = (total + 10) / 20;
-		if z == 0 {
-			return None;
-		}
-		let weighted: u32 = self
-			.periods
-			.into_iter()
-			.zip(weights)
-			.map(|(period, weight)| u32::from(period.get()) * weight)
-			.sum();
-		let period = (weighted + total / 2) / total;
-		let x = (period * 225 / 1000).isqrt().clamp(1, period / 10);
-		let y = period - x;
-		let [lo, mid, hi, _] = (x | (y << 5) | (z << 15)).to_le_bytes();
-		Some([lo, mid, hi])
-	}
-
-	pub(crate) fn v3(self) -> [u8; 8] {
-		let [a, b, c, d] = self.periods.map(encode_interval);
-		let [e, f, g, h] = self.amplitudes;
-		[a, b, c, d, e, f, g, h]
-	}
-}
-
 #[expect(clippy::cast_sign_loss)]
 pub(crate) fn capture(
-	scope: &veynu::Context,
-	mode: Mode,
-) -> Result<impl Stream<Item = Result<Frame>> + Unpin + use<>> {
-	let device = cpal::default_host()
-		.default_output_device()
-		.context("No default playback device found")?;
+	args: &crate::Args,
+) -> Result<
+	impl Stream<Item = Result<(Instant, [(PulseInterval, u8); 2], [f32; HOPS], usize)>> + Unpin + use<>,
+> {
+	let mode = match (args.channel, args.mode) {
+		(Some(_), Mode::Spatial) => Mode::Rhythm,
+		(_, mode) => mode,
+	};
+	let (mic, density) = (args.mic, args.density);
+	#[cfg(target_os = "linux")]
+	let host = cpal::host_from_id(cpal::HostId::PulseAudio)
+		.context("Connect to PulseAudio or PipeWire (pipewire-pulse)")?;
+	#[cfg(not(target_os = "linux"))]
+	let host = cpal::default_host();
+	let device = if mic {
+		host.default_input_device()
+			.context("No default microphone found")?
+	} else {
+		host.default_output_device()
+			.context("No default playback device found")?
+	};
+	#[cfg(target_os = "linux")]
+	let device = if mic {
+		device
+	} else {
+		let monitor = format!("{}.monitor", device.id()?.id());
+		host.input_devices()?
+			.find(|d| d.id().is_ok_and(|id| id.id() == monitor))
+			.context("Default playback monitor unavailable")?
+	};
+	let config = if mic || cfg!(target_os = "linux") {
+		device.default_input_config()?
+	} else {
+		device.default_output_config()?
+	};
 	let description = device.description()?;
 	let name = description.name();
-	let config = device.default_output_config()?;
 	let rate = config.sample_rate() as usize;
 	let channels = config.channels() as usize;
-	ensure!(
-		rate >= 8000 && channels > 0,
-		"Invalid playback device format"
-	);
-	info!(
-		device = name,
-		rate,
-		channels,
-		?mode,
-		"Capturing system audio"
-	);
+	ensure!(rate >= 8000 && channels > 0, "Invalid audio device format");
+	info!(device = name, rate, channels, ?mode, mic, "Capturing audio");
 	let per_second = 1000 / PULSE_INTERVAL.as_millis() as usize;
 	let capacity = rate.div_ceil(per_second);
 	let mut remainder = 0;
@@ -136,118 +114,247 @@ pub(crate) fn capture(
 		None,
 	)?;
 	stream.play()?;
-	scope.effect(move || drop(stream))?;
 
-	let n = capacity.next_power_of_two();
+	let n = capacity.next_power_of_two()
+		* if matches!(mode, Mode::Guitar | Mode::Vocal | Mode::Piano) {
+			2
+		} else {
+			1
+		};
 	let fft = RealFftPlanner::<f32>::new().plan_fft_forward(n);
-	let window: Vec<_> = apodize::hanning_iter(n + 1)
-		.take(n)
-		.map(|x| x as f32)
-		.collect();
+	let loudness = LoudnessAnalyser::new();
+	let mut hann = vec![1_f32; n + 1];
+	window::hann(&mut hann);
+	hann.truncate(n);
 	let mut signal = fft.make_input_vec();
 	let mut spectrum = fft.make_output_vec();
 	let mut scratch = fft.make_scratch_vec();
 	let mut previous = [vec![0.; n], vec![0.; n]];
-	let mut envelopes = [0.; 2];
-	let mut reference = 0.15_f32;
+	let frequencies: Vec<_> = (1..spectrum.len())
+		.map(|i| (i * rate) as f32 / n as f32)
+		.take_while(|&hz| hz <= 15_000.)
+		.collect();
+	let [bass, treble] = [180., 2500.].map(|edge| frequencies.partition_point(|&hz| hz < edge));
+	let ranges_hz = [0..bass, bass..treble, treble..frequencies.len()];
+	debug!(
+		fft_size = n,
+		block_samples = capacity,
+		hop_ms = PULSE_INTERVAL.as_secs_f32() * 1000. / HOPS as f32,
+		density,
+		pulse_ms = PULSE_INTERVAL.as_millis(),
+		bass_hz = 180,
+		treble_hz = 2500,
+		"Audio analyzer ready"
+	);
+	let mut powers = vec![0.; frequencies.len()];
+	let mut histories = [[(0_f32, 0_f32); 3]; 2];
+	let mut references = [0.15_f32; 2];
+	let layered = !matches!(mode, Mode::Rhythm | Mode::Spatial);
+	let (floor, ceiling) = match mode {
+		Mode::Guitar => (75., 1350.),
+		Mode::Vocal => (75., 1050.),
+		Mode::Piano => (40., 4200.),
+		_ => (165., 1800.),
+	};
+	let [low, high] = [floor, ceiling].map(|f| frequencies.partition_point(|&hz| hz < f));
+	let inverse = RealFftPlanner::new().plan_fft_inverse(1024);
+	let mut tonal = inverse.make_input_vec();
+	let mut melody = inverse.make_output_vec();
+	let mut inverse_scratch = inverse.make_scratch_vec();
+	let yin = YinEstimator::new(melody.len() as f32 * rate as f32 / n as f32)
+		.with_frequency_range(floor, ceiling);
+	let mut previous_lead = 0_f32;
 	let mut last = Instant::now();
 	let ranges = StereoValue::symmetric(AudioPatternRange {
 		amplitude: 0.0..1.0,
 		frequency: 40_f32.log2()..8000_f32.log2(),
 	});
-	let mut waves = [Wave::SILENT; 2];
-	let mut step = 0;
+
 	let mut pattern = StereoPattern::default();
 	Ok(ReceiverStream::new(input).map(move |input| {
+		let _stream = &stream;
 		let (time, chunk) = input?;
 		if time.duration_since(last) > 2 * PULSE_INTERVAL {
-			waves.fill(Wave::SILENT);
-			step = 0;
-			envelopes.fill(0.);
+			previous_lead = 0.;
+			histories.fill([(0., 0.); 3]);
 			for buf in &mut previous {
 				buf.fill(0.);
 			}
 		}
 		last = time;
 
-		let mut samples = [Sample::default(); 2];
-		for ((buf, sample), ch) in previous.iter_mut().zip(&mut samples).zip([0, 1]) {
-			buf.rotate_left(chunk.len());
-			let mut power = 0.;
-			for (out, frame) in buf.split_at_mut(n - chunk.len()).1.iter_mut().zip(&chunk) {
-				let x = if ch == 0 { frame[0] } else { frame[1] };
-				*out = if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
-				power = out.mul_add(*out, power);
+		let mut bands = [[(0_f32, 0_f32); 3]; 2];
+		let mut peaks = [0_f32; HOPS];
+		let mut lead_power = 0.;
+		let mut peak_hz = 0.;
+		for ((buf, side), ch) in previous.iter_mut().zip(&mut bands).zip([0, 1]) {
+			powers.fill(0.);
+			let mut rms = 0_f32;
+			for (i, peak) in peaks.iter_mut().enumerate() {
+				let hop = chunk
+					.get(i * chunk.len() / HOPS..(i + 1) * chunk.len() / HOPS)
+					.context("Invalid audio hop")?;
+				buf.rotate_left(hop.len());
+				let tail = buf.split_at_mut(n - hop.len()).1;
+				for (out, frame) in tail.iter_mut().zip(hop) {
+					let x = if ch == 0 { frame[0] } else { frame[1] };
+					*out = if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
+					*peak = peak.max(out.abs());
+				}
+				rms = rms.max(loudness.rms(tail));
+				if rms < 0.0025 {
+					continue;
+				}
+				signal.copy_from_slice(buf);
+				window::apply(&mut signal, &hann);
+				fft.process_with_scratch(&mut signal, &mut spectrum, &mut scratch)?;
+				for (out, value) in powers.iter_mut().zip(spectrum.iter().skip(1)) {
+					*out += value.norm_sqr();
+				}
 			}
-			let rms = (power / chunk.len() as f32).sqrt();
 			if rms < 0.0025 {
 				buf.fill(0.);
 				continue;
 			}
-			for ((out, x), win) in signal.iter_mut().zip(buf).zip(&window) {
-				*out = *x * win;
+			let total: f32 = powers.iter().sum();
+			if total <= f32::EPSILON {
+				continue;
 			}
-			fft.process_with_scratch(&mut signal, &mut spectrum, &mut scratch)?;
-			let mut energy = 0.;
-			let mut bass = 0.;
-			let mut centroid = 0.;
-			for (bin, value) in spectrum.iter().enumerate().skip(1) {
-				let hz = (bin * rate) as f32 / n as f32;
-				if hz > 15000. {
-					break;
-				}
-				let e = value.norm_sqr();
-				energy += e;
-				if hz < 180. {
-					bass += e;
-				}
-				centroid = e.mul_add(hz, centroid);
+			for ((energy, moment), range) in side.iter_mut().zip(&ranges_hz) {
+				let bins = powers.get(range.clone()).context("Invalid FFT band")?;
+				let hz = frequencies
+					.get(range.clone())
+					.context("Invalid frequency band")?;
+				*energy = rms.powi(2) * (bins.iter().sum::<f32>() / total);
+				let centroid = spectral_centroid(bins, hz).map_err(|e| anyhow::anyhow!("{e}"))?;
+				*moment = *energy * centroid.max(40.).log2();
 			}
-			if energy > 0. {
-				let low = bass / energy;
-				sample.amplitude = rms * low.mul_add(0.25, 1.);
-				sample.frequency = centroid / energy;
+			if layered
+				&& let Some((&power, &hz)) = powers
+					.iter()
+					.zip(&frequencies)
+					.skip(low)
+					.take(high - low)
+					.max_by(|a, b| a.0.total_cmp(b.0))
+			{
+				let strength = rms.powi(2) * power / total;
+				if strength > lead_power {
+					lead_power = strength;
+					peak_hz = hz;
+					tonal.fill(realfft::num_complex::Complex::default());
+					let band = low + 1..=high;
+					tonal
+						.get_mut(band.clone())
+						.context("Invalid pitch band")?
+						.copy_from_slice(spectrum.get(band).context("Missing pitch bins")?);
+				}
 			}
 		}
-		if matches!(mode, Mode::Rhythm) {
-			let [a, b] = samples;
-			let weight = (a.amplitude + b.amplitude).max(1e-9);
-			samples.fill(Sample {
-				frequency: a.frequency.mul_add(a.amplitude, b.frequency * b.amplitude) / weight,
-				amplitude: a.amplitude.hypot(b.amplitude) * std::f32::consts::FRAC_1_SQRT_2,
-			});
+		if !matches!(mode, Mode::Spatial) {
+			let [left, right] = &mut bands;
+			for (l, r) in left.iter_mut().zip(right) {
+				*l = (l.0.midpoint(r.0), l.1.midpoint(r.1));
+				*r = *l;
+			}
 		}
-		reference = (reference * 0.997)
-			.max(0.06)
-			.max(samples[0].amplitude)
-			.max(samples[1].amplitude);
-		for (sample, envelope) in samples.iter_mut().zip(&mut envelopes) {
-			let level = sample.amplitude / reference;
-			let onset = (level - *envelope).max(0.);
-			*envelope = if level == 0. {
-				0.
-			} else {
-				level.max(*envelope * 0.65)
-			};
-			sample.amplitude = envelope.mul_add(0.8, 0.2 * onset);
-			sample.frequency = sample.frequency.max(40.).log2();
+		let mut samples = [Sample::default(); 2];
+		let mut bass_share = [0_f32; 2];
+		let mut lead_hz = 0.;
+		for (ch, (((side, history), sample), bass)) in bands
+			.into_iter()
+			.zip(&mut histories)
+			.zip(&mut samples)
+			.zip(&mut bass_share)
+			.enumerate()
+		{
+			if layered && ch == 1 {
+				let level = lead_power.sqrt();
+				let attack = (level - previous_lead).max(0.);
+				previous_lead = level;
+				if lead_power > 0.000_004 {
+					inverse.process_with_scratch(&mut tonal, &mut melody, &mut inverse_scratch)?;
+					let estimate = yin.estimate(&melody).map_err(|e| anyhow::anyhow!("{e}"))?;
+					lead_hz = estimate
+						.frequency_hz
+						.filter(|&hz| hz >= floor && hz <= ceiling)
+						.unwrap_or(peak_hz);
+					sample.frequency = (lead_hz / floor).log(ceiling / floor).mul_add(6., 6.);
+					sample.amplitude = match mode {
+						Mode::Piano => 2.5_f32.mul_add(attack, 1.4 * level),
+						Mode::Vocal => level * (1.25 + estimate.confidence),
+						_ => level * 2.,
+					};
+				}
+				continue;
+			}
+			let mut power = 0.;
+			let mut pitch = 0.;
+			for (band, ((energy, moment), (last_level, accent))) in
+				side.into_iter().zip(history).enumerate()
+			{
+				let level = energy.sqrt();
+				let rise = (level - *last_level).max(0.);
+				*last_level = level;
+				if level < 0.001 {
+					*accent = 0.;
+					continue;
+				}
+				let (decay, sweep) = match band {
+					0 => (0.86, 1.1),
+					1 => (0.67, 0.7),
+					_ => (0.45, 0.35),
+				};
+				*accent = rise.max(*accent * decay);
+				let attack = (*accent / level).min(1.);
+				let gain = if layered && band != 0 {
+					0.85 * attack
+				} else {
+					attack.mul_add(0.45, 0.55)
+				};
+				let mut weight = energy * gain * gain;
+				if band == 0 {
+					weight *= 1.35_f32.powi(2);
+					*bass = weight;
+				}
+				power += weight;
+				pitch = weight.mul_add(attack.mul_add(sweep, moment / energy), pitch);
+			}
+			if power > 0. {
+				*bass /= power;
+				sample.frequency = (-0.55_f32).mul_add(*bass, pitch / power);
+				sample.amplitude = power.sqrt();
+			}
+		}
+		let common = samples[0].amplitude.max(samples[1].amplitude);
+		for ((sample, bass), reference) in samples.iter_mut().zip(bass_share).zip(&mut references) {
+			*reference =
+				(*reference * 0.997)
+					.max(0.06)
+					.max(if layered { sample.amplitude } else { common });
+			let level = sample.amplitude / *reference;
+			sample.amplitude = (bass.mul_add(0.3, 0.5) * level).mul_add(1. - level, level);
 		}
 		let [a, b] = samples;
 		pattern.frames.push(StereoFrame { a, b });
 		pattern = std::mem::take(&mut pattern).into_relative_in(&ranges).0;
 		let frame = pattern.frames.pop().context("Missing pulse sample")?;
-		for (wave, sample) in waves.iter_mut().zip([frame.a, frame.b]) {
-			let ms = (200. * 0.05_f32.powf(sample.frequency)).round() as u16;
-			wave.periods.rotate_left(1);
-			wave.amplitudes.rotate_left(1);
-			wave.periods[3] = PulseInterval::new(ms)?;
-			wave.amplitudes[3] = (100. * sample.amplitude).round() as u8;
+		let mut samples = [(PulseInterval::MIN, 0); 2];
+		for (out, sample) in samples.iter_mut().zip([frame.a, frame.b]) {
+			let ms = (200. * 0.05_f32.powf(sample.frequency) * (100. / f32::from(density))).round()
+				as u16;
+			*out = (
+				PulseInterval::new(ms.max(PulseInterval::MIN.get()))?,
+				(100. * sample.amplitude).round() as u8,
+			);
 		}
-		step = (step + 1) % 4;
-		Ok(Frame {
-			time,
-			channels: waves,
-			complete: step == 0,
-		})
+		trace!(
+			lead_hz,
+			age_us = time.elapsed().as_micros(),
+			bands_a = ?bands[0].map(|(power, _)| (power.sqrt() * 1000.).round()),
+			bands_b = ?bands[1].map(|(power, _)| (power.sqrt() * 1000.).round()),
+			bass_pct = ?bass_share.map(|v| (100. * v).round()),
+			"Audio analysis (low/mid/high RMS x1000)"
+		);
+		Ok((time, samples, peaks, rate))
 	}))
 }

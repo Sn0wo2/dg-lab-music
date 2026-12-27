@@ -15,4 +15,6 @@ build-ws = "build --workspace"
 publish-dry = "publish --dry-run --allow-dirty"
 
 [env]
+OPENTUI_LIB_DIR = { value = "target/opentui", relative = true }
+OPENTUI_LIB_HINT = "Run bash .cargo/opentui.sh or set OPENTUI_LIB_DIR"
 RUSTDOCFLAGS = "-D warnings"

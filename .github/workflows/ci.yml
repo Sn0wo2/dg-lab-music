@@ -47,6 +47,8 @@ jobs:
             "has_features=\(any(.packages[]; .features | length > 0))"
           ' <<< "$metadata" >> "$GITHUB_OUTPUT"
 
+      - run: bash .cargo/opentui.sh linux-x64
+
       - name: Apply Clippy and rustfmt fixes
         id: lint
         continue-on-error: true
@@ -75,6 +77,24 @@ jobs:
           cargo doc-all
 
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  desktop:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - run: bash .cargo/opentui.sh
+      - run: cargo build --locked
+      - run: cargo run --locked -- --help
 
   build:
     name: Build Windows
@@ -117,6 +137,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-geiger
+
+      - run: bash .cargo/opentui.sh linux-x64
 
       - name: Scan unsafe code
         run: cargo +nightly geiger --all-features --output-format GitHubMarkdown >> "$GITHUB_STEP_SUMMARY"

@@ -23,7 +23,14 @@ archives:
     formats: [zip]
     ids: [windows-amd64-v2]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}_v2"
-    files: ["LICENS[E]", "README.m[d]"]
+    files:
+      - "LICENS[E]"
+      - "README.m[d]"
+      - src: target/opentui/opentui.dll
+        strip_parent: true
+      - src: target/opentui/{LICENSE*,AUTHORS*,PATENTS*,FFMPEG-SOURCE.md}
+        dst: opentui
+        strip_parent: true
 
   - <<: *amd64-archive
     id: amd64-v3
