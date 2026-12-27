@@ -12,7 +12,6 @@ use futures_util::StreamExt;
 use std::io::Write;
 use tracing::{Level, debug, info};
 use tracing_subscriber::EnvFilter;
-use utils::Channel;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -32,7 +31,14 @@ async fn main() -> Result<()> {
 		config = config.with_writers([acta::Writer::custom(writer)]);
 	}
 	let _log = acta::init(config.build())?;
-	debug!(mode=?args.mode, relay=args.relay.is_some(), all=args.all, selected=args.slot.len(),preview=args.preview,"Startup settings");
+	debug!(
+		mode = ?args.mode,
+		relay = args.relay.is_some(),
+		all = args.all,
+		selected = args.slot.len(),
+		preview = args.preview,
+		"Startup settings"
+	);
 	if args.visual && !args.preview {
 		writeln!(
 			std::io::stdout(),

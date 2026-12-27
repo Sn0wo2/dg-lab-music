@@ -61,10 +61,7 @@ pub(crate) fn frames<'a>(
 	} else {
 		music::capture(args)?.right_stream()
 	};
-	let mut waves = [Wave::SILENT; 2];
 	let hooked = triggers.is_some();
-	let mut step = 0;
-	let mut last = Instant::now();
 	let clock = futures_util::stream::unfold(
 		(audio, args.keys_only),
 		move |(mut audio, idle)| async move {
@@ -74,8 +71,11 @@ pub(crate) fn frames<'a>(
 				PULSE_INTERVAL * 2
 			};
 			tokio::select! {
-				item = audio.next() => Some((item?,(audio,false))),
-				() = tokio::time::sleep(delay), if hooked || args.visual => Some((Ok((Instant::now(),[(PulseInterval::MIN,0);2],[0.;HOPS],0)),(audio,true))),
+				item = audio.next() => Some((item?, (audio, false))),
+				() = tokio::time::sleep(delay), if hooked || args.visual => Some((
+					Ok((Instant::now(), [(PulseInterval::MIN, 0); 2], [0.; HOPS], 0)),
+					(audio, true),
+				)),
 			}
 		},
 	);
@@ -86,7 +86,7 @@ pub(crate) fn frames<'a>(
 		Some((press, Some(rx)))
 	})
 	.filter(|(at, ..)| futures_util::future::ready(at.elapsed() < 2 * PULSE_INTERVAL));
-	let mut overlay = Vec::new().into_iter();
+
 	let mix = |(period, amp): (PulseInterval, u8),
 	           (ms, level): (u16, u8)|
 	 -> Result<(PulseInterval, u8)> {
@@ -109,10 +109,15 @@ pub(crate) fn frames<'a>(
 		}
 		Ok(channels)
 	};
+
+	let mut waves = [Wave::SILENT; 2];
+	let mut overlay = Vec::new().into_iter();
+	let mut step = 0;
+	let mut last = Instant::now();
 	let mapped = futures_util::stream::select(clock.map(Either::Left), presses.map(Either::Right))
 		.map(move |event| {
-			let item = match event {
-				Either::Left(item) => item,
+			let (time, mut samples, peaks, rate) = match event {
+				Either::Left(item) => item?,
 				Either::Right((time, pulse, mouse)) => {
 					let mut points = pulse.samples(mouse, args.pulse_level);
 					if args.keys_only || time.duration_since(last) > 2 * PULSE_INTERVAL {
@@ -150,7 +155,6 @@ pub(crate) fn frames<'a>(
 					});
 				}
 			};
-			let (time, mut samples, peaks, rate) = item?;
 			if time.duration_since(last) > 2 * PULSE_INTERVAL {
 				waves.fill(Wave::SILENT);
 				overlay = Vec::new().into_iter();
@@ -161,13 +165,11 @@ pub(crate) fn frames<'a>(
 			if preview_only && let Some((ms, amp)) = overlay.next() {
 				samples.fill((PulseInterval::new(ms)?, amp));
 			}
-			if let Some(channel) = args.channel {
+			if args.channel.is_some() {
 				let [(beat, a), (lead, b)] = samples;
 				samples.fill((PulseInterval::MIN, 0));
-				let mono = (if b > 0 { lead } else { beat }, a.max(b));
-				match channel {
-					crate::Channel::A => samples[0] = mono,
-					crate::Channel::B => samples[1] = mono,
+				for (_, sample) in args.outputs(samples.each_mut()) {
+					*sample = (if b > 0 { lead } else { beat }, a.max(b));
 				}
 			}
 			for (wave, sample) in waves.iter_mut().zip(samples) {

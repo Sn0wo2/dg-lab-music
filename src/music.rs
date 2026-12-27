@@ -3,19 +3,21 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use dasp_signal::Signal;
 use dungeonctl::{
 	core::StereoValue,
 	pattern::{AudioPatternRange, PULSE_INTERVAL, Sample, StereoFrame, StereoPattern},
 };
 use futures_util::{Stream, StreamExt};
-use pulselink_pattern::PulseInterval;
-use realfft::RealFftPlanner;
-use resonant_analysis::{LoudnessAnalyser, pitch::YinEstimator, spectral::spectral_centroid};
-use resonant_core::window;
+use pitch_detection::detector::{PitchDetector, mcleod::McLeodDetector};
+use pulselink_pattern::{PulseIntensity, PulseInterval};
+use resonant_analysis::{LoudnessAnalyser, onset::OnsetDetector};
+use spectrum_analyzer::{FrequencyLimit, samples_fft_to_spectrum, windows::hann_window};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, trace};
 
+// 每块分成 10 段，分别记录峰值，避免漏掉短促的鼓点。
 pub(crate) const HOPS: usize = 10;
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -28,6 +30,21 @@ pub(crate) enum Mode {
 	Spatial,
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum Waveform {
+	Direct,
+	Sine,
+	Triangle,
+	Square,
+	Rise,
+	Fall,
+	Ripple,
+	Alternate,
+	Noise,
+}
+
+// 采集音频 → 分析节奏和音高 → 生成 A、B 两路脉冲。
+// 每块返回采集时间、两路（间隔、强度）、分段峰值和采样率。
 #[expect(clippy::cast_sign_loss)]
 pub(crate) fn capture(
 	args: &crate::Args,
@@ -66,16 +83,27 @@ pub(crate) fn capture(
 		device.default_output_config()?
 	};
 	let description = device.description()?;
-	let name = description.name();
 	let rate = config.sample_rate() as usize;
 	let channels = config.channels() as usize;
 	ensure!(rate >= 8000 && channels > 0, "Invalid audio device format");
-	info!(device = name, rate, channels, ?mode, mic, "Capturing audio");
+	info!(
+		device = description.name(),
+		rate,
+		channels,
+		?mode,
+		mic,
+		"Capturing audio"
+	);
+
+	// 每个脉冲周期收集一块音频。
 	let per_second = 1000 / PULSE_INTERVAL.as_millis() as usize;
+	// 每块帧数 = 采样率 ÷ 每秒块数。容量向上取整，实际帧数按余数调整。
 	let capacity = rate.div_ceil(per_second);
 	let mut remainder = 0;
 	let mut count = rate / per_second;
+
 	let (tx, input) = mpsc::channel::<Result<_>>(3);
+	// 预留一个错误通知的位置，音频排满也能报错。
 	let mut failure = Some(tx.clone().try_reserve_owned()?);
 	let mut last_callback = Instant::now();
 	let mut block = Vec::with_capacity(capacity);
@@ -83,16 +111,20 @@ pub(crate) fn capture(
 		config.into(),
 		move |data: &[f32], _| {
 			let now = Instant::now();
+			// 停顿超过 3 个周期就丢掉半块，避免拼接不连续的音频。
 			if now.duration_since(last_callback) > 3 * PULSE_INTERVAL {
 				block.clear();
 			}
 			last_callback = now;
 			for frame in data.chunks_exact(channels) {
 				let Some(&left) = frame.first() else { continue };
+				// 单声道没有右声道，直接复制左声道。
 				block.push([left, frame.get(1).copied().unwrap_or(left)]);
 				if block.len() == count {
+					// 累积除不尽的余数，够一帧时补上。
 					remainder = (remainder + rate) % per_second;
 					count = (rate + remainder) / per_second;
+					// 队列满就丢掉这块，采集回调不能等分析结束。
 					if let Ok(permit) = tx.try_reserve() {
 						permit.send(Ok((
 							now,
@@ -115,246 +147,182 @@ pub(crate) fn capture(
 	)?;
 	stream.play()?;
 
-	let n = capacity.next_power_of_two()
-		* if matches!(mode, Mode::Guitar | Mode::Vocal | Mode::Piano) {
-			2
-		} else {
-			1
-		};
-	let fft = RealFftPlanner::<f32>::new().plan_fft_forward(n);
-	let loudness = LoudnessAnalyser::new();
-	let mut hann = vec![1_f32; n + 1];
-	window::hann(&mut hann);
-	hann.truncate(n);
-	let mut signal = fft.make_input_vec();
-	let mut spectrum = fft.make_output_vec();
-	let mut scratch = fft.make_scratch_vec();
-	let mut previous = [vec![0.; n], vec![0.; n]];
-	let frequencies: Vec<_> = (1..spectrum.len())
-		.map(|i| (i * rate) as f32 / n as f32)
-		.take_while(|&hz| hz <= 15_000.)
-		.collect();
-	let [bass, treble] = [180., 2500.].map(|edge| frequencies.partition_point(|&hz| hz < edge));
-	let ranges_hz = [0..bass, bass..treble, treble..frequencies.len()];
-	debug!(
-		fft_size = n,
-		block_samples = capacity,
-		hop_ms = PULSE_INTERVAL.as_secs_f32() * 1000. / HOPS as f32,
-		density,
-		pulse_ms = PULSE_INTERVAL.as_millis(),
-		bass_hz = 180,
-		treble_hz = 2500,
-		"Audio analyzer ready"
-	);
-	let mut powers = vec![0.; frequencies.len()];
-	let mut histories = [[(0_f32, 0_f32); 3]; 2];
-	let mut references = [0.15_f32; 2];
+	let waveform = args.waveform;
+	let oscillator = || dasp_signal::rate(per_second as f64).const_hz(f64::from(args.wave_rate));
+	let mut sine = oscillator().sine();
+	let mut saw = oscillator().saw();
+	let mut square = oscillator().square();
+	let mut noise = oscillator().noise_simplex();
+
 	let layered = !matches!(mode, Mode::Rhythm | Mode::Spatial);
+	// 至少保留两个周期，才能识别音域下限的音符。
 	let (floor, ceiling) = match mode {
-		Mode::Guitar => (75., 1350.),
+		Mode::Guitar => (75_f32, 1350_f32),
 		Mode::Vocal => (75., 1050.),
 		Mode::Piano => (40., 4200.),
 		_ => (165., 1800.),
 	};
-	let [low, high] = [floor, ceiling].map(|f| frequencies.partition_point(|&hz| hz < f));
-	let inverse = RealFftPlanner::new().plan_fft_inverse(1024);
-	let mut tonal = inverse.make_input_vec();
-	let mut melody = inverse.make_output_vec();
-	let mut inverse_scratch = inverse.make_scratch_vec();
-	let yin = YinEstimator::new(melody.len() as f32 * rate as f32 / n as f32)
-		.with_frequency_range(floor, ceiling);
-	let mut previous_lead = 0_f32;
+	let size = (2 * capacity)
+		.max((2. * rate as f32 / floor).ceil() as usize)
+		.next_power_of_two();
+	ensure!(size <= 32768, "Sample rate exceeds FFT size limit");
+	let mut history = [vec![0.; size], vec![0.; size]];
+	let mut pitch = layered.then(|| McLeodDetector::new(size, size / 2));
+	let loudness = LoudnessAnalyser::new();
+	// 短窗找鼓点，长窗分辨音高。
+	let window = capacity.next_power_of_two() / 2;
+	let hop = window / 4;
+	let detector = OnsetDetector::new(rate as f32)
+		.with_window_size(window)
+		.with_hop_size(hop);
 	let mut last = Instant::now();
-	let ranges = StereoValue::symmetric(AudioPatternRange {
+	let mut reference = 0.15_f32;
+	// 峰值约 6 秒衰减一半。
+	let decay = 0.5_f32.powf(PULSE_INTERVAL.as_secs_f32() / 6.);
+	let range = AudioPatternRange {
 		amplitude: 0.0..1.0,
 		frequency: 40_f32.log2()..8000_f32.log2(),
-	});
-
+	};
+	let mut ranges = StereoValue::symmetric(range);
+	if layered {
+		ranges.b.frequency = floor.log2()..ceiling.log2();
+	}
 	let mut pattern = StereoPattern::default();
+	debug!(
+		size,
+		window,
+		hop,
+		density,
+		?waveform,
+		"Audio analyzer ready"
+	);
+
 	Ok(ReceiverStream::new(input).map(move |input| {
+		// 持有采集流，直到接收端退出。
 		let _stream = &stream;
 		let (time, chunk) = input?;
-		if time.duration_since(last) > 2 * PULSE_INTERVAL {
-			previous_lead = 0.;
-			histories.fill([(0., 0.); 3]);
-			for buf in &mut previous {
+		let mut peaks = [0_f32; HOPS];
+		let mut samples = [Sample::default(); 2];
+		let mut lead = Sample::default();
+		let mut peak_rms = 0_f32;
+		for ((buf, sample), ch) in history.iter_mut().zip(&mut samples).zip([0, 1]) {
+			if time.duration_since(last) > 2 * PULSE_INTERVAL {
 				buf.fill(0.);
+			}
+			buf.rotate_left(chunk.len());
+			let tail = buf.split_at_mut(size - chunk.len()).1;
+			for (out, frame) in tail.iter_mut().zip(&chunk) {
+				let x = if ch == 0 { frame[0] } else { frame[1] };
+				*out = if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
+			}
+			for (i, peak) in peaks.iter_mut().enumerate() {
+				let part = tail
+					.get(i * tail.len() / HOPS..(i + 1) * tail.len() / HOPS)
+					.context("Invalid audio hop")?;
+				*peak = peak.max(loudness.peak(part));
+			}
+			let rms = loudness.rms(tail);
+			peak_rms = peak_rms.max(rms);
+			if rms < 0.0025 {
+				continue;
+			}
+
+			// 只取本块刚能确认的起音，避免重复触发同一个鼓点。
+			let onset = detector
+				.detect(buf)
+				.map_err(|e| anyhow::anyhow!("{e}"))?
+				.iter()
+				.any(|event| {
+					// 忽略稳态长音的微小频谱波动。
+					event.sample_index + window + hop > size - chunk.len()
+						&& event.strength > window as f32 * rms * 0.1
+				});
+			let spectrum = samples_fft_to_spectrum(
+				&hann_window(buf),
+				rate as u32,
+				FrequencyLimit::range(40., 8000_f32.min(rate as f32 / 2.)),
+				None,
+			)?;
+			let dominant = spectrum.max().0.val();
+			sample.frequency = dominant.log2();
+			sample.amplitude = if onset { rms } else { rms / 2. };
+
+			if let Some(pitch) = &mut pitch {
+				// 从两边选更清晰响亮的主音，识别失败时用音域内最强的频率。
+				let note = pitch
+					.get_pitch(buf, rate, 0., 0.7)
+					.filter(|p| (floor..=ceiling).contains(&p.frequency));
+				let fallback = || {
+					spectrum
+						.data()
+						.iter()
+						.filter(|(hz, _)| (floor..=ceiling).contains(&hz.val()))
+						.max_by_key(|(_, level)| *level)
+						.map(|(hz, _)| hz.val())
+				};
+				let Some(hz) = note.as_ref().map(|p| p.frequency).or_else(fallback) else {
+					continue;
+				};
+				let clarity = note.map_or(0.5, |p| p.clarity.clamp(0., 1.));
+				let amplitude = match mode {
+					Mode::Piano if onset => rms,
+					Mode::Vocal => rms * clarity.powi(2),
+					_ => rms * clarity,
+				};
+				if amplitude > lead.amplitude {
+					lead = Sample {
+						amplitude,
+						frequency: hz.log2(),
+					};
+				}
 			}
 		}
 		last = time;
-
-		let mut bands = [[(0_f32, 0_f32); 3]; 2];
-		let mut peaks = [0_f32; HOPS];
-		let mut lead_power = 0.;
-		let mut peak_hz = 0.;
-		for ((buf, side), ch) in previous.iter_mut().zip(&mut bands).zip([0, 1]) {
-			powers.fill(0.);
-			let mut rms = 0_f32;
-			for (i, peak) in peaks.iter_mut().enumerate() {
-				let hop = chunk
-					.get(i * chunk.len() / HOPS..(i + 1) * chunk.len() / HOPS)
-					.context("Invalid audio hop")?;
-				buf.rotate_left(hop.len());
-				let tail = buf.split_at_mut(n - hop.len()).1;
-				for (out, frame) in tail.iter_mut().zip(hop) {
-					let x = if ch == 0 { frame[0] } else { frame[1] };
-					*out = if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
-					*peak = peak.max(out.abs());
-				}
-				rms = rms.max(loudness.rms(tail));
-				if rms < 0.0025 {
-					continue;
-				}
-				signal.copy_from_slice(buf);
-				window::apply(&mut signal, &hann);
-				fft.process_with_scratch(&mut signal, &mut spectrum, &mut scratch)?;
-				for (out, value) in powers.iter_mut().zip(spectrum.iter().skip(1)) {
-					*out += value.norm_sqr();
-				}
-			}
-			if rms < 0.0025 {
-				buf.fill(0.);
-				continue;
-			}
-			let total: f32 = powers.iter().sum();
-			if total <= f32::EPSILON {
-				continue;
-			}
-			for ((energy, moment), range) in side.iter_mut().zip(&ranges_hz) {
-				let bins = powers.get(range.clone()).context("Invalid FFT band")?;
-				let hz = frequencies
-					.get(range.clone())
-					.context("Invalid frequency band")?;
-				*energy = rms.powi(2) * (bins.iter().sum::<f32>() / total);
-				let centroid = spectral_centroid(bins, hz).map_err(|e| anyhow::anyhow!("{e}"))?;
-				*moment = *energy * centroid.max(40.).log2();
-			}
-			if layered
-				&& let Some((&power, &hz)) = powers
-					.iter()
-					.zip(&frequencies)
-					.skip(low)
-					.take(high - low)
-					.max_by(|a, b| a.0.total_cmp(b.0))
-			{
-				let strength = rms.powi(2) * power / total;
-				if strength > lead_power {
-					lead_power = strength;
-					peak_hz = hz;
-					tonal.fill(realfft::num_complex::Complex::default());
-					let band = low + 1..=high;
-					tonal
-						.get_mut(band.clone())
-						.context("Invalid pitch band")?
-						.copy_from_slice(spectrum.get(band).context("Missing pitch bins")?);
-				}
-			}
-		}
 		if !matches!(mode, Mode::Spatial) {
-			let [left, right] = &mut bands;
-			for (l, r) in left.iter_mut().zip(right) {
-				*l = (l.0.midpoint(r.0), l.1.midpoint(r.1));
-				*r = *l;
-			}
+			let rhythm = if samples[0].amplitude >= samples[1].amplitude {
+				samples[0]
+			} else {
+				samples[1]
+			};
+			samples = [rhythm, if layered { lead } else { rhythm }];
 		}
-		let mut samples = [Sample::default(); 2];
-		let mut bass_share = [0_f32; 2];
-		let mut lead_hz = 0.;
-		for (ch, (((side, history), sample), bass)) in bands
-			.into_iter()
-			.zip(&mut histories)
-			.zip(&mut samples)
-			.zip(&mut bass_share)
-			.enumerate()
-		{
-			if layered && ch == 1 {
-				let level = lead_power.sqrt();
-				let attack = (level - previous_lead).max(0.);
-				previous_lead = level;
-				if lead_power > 0.000_004 {
-					inverse.process_with_scratch(&mut tonal, &mut melody, &mut inverse_scratch)?;
-					let estimate = yin.estimate(&melody).map_err(|e| anyhow::anyhow!("{e}"))?;
-					lead_hz = estimate
-						.frequency_hz
-						.filter(|&hz| hz >= floor && hz <= ceiling)
-						.unwrap_or(peak_hz);
-					sample.frequency = (lead_hz / floor).log(ceiling / floor).mul_add(6., 6.);
-					sample.amplitude = match mode {
-						Mode::Piano => 2.5_f32.mul_add(attack, 1.4 * level),
-						Mode::Vocal => level * (1.25 + estimate.confidence),
-						_ => level * 2.,
-					};
-				}
-				continue;
-			}
-			let mut power = 0.;
-			let mut pitch = 0.;
-			for (band, ((energy, moment), (last_level, accent))) in
-				side.into_iter().zip(history).enumerate()
-			{
-				let level = energy.sqrt();
-				let rise = (level - *last_level).max(0.);
-				*last_level = level;
-				if level < 0.001 {
-					*accent = 0.;
-					continue;
-				}
-				let (decay, sweep) = match band {
-					0 => (0.86, 1.1),
-					1 => (0.67, 0.7),
-					_ => (0.45, 0.35),
-				};
-				*accent = rise.max(*accent * decay);
-				let attack = (*accent / level).min(1.);
-				let gain = if layered && band != 0 {
-					0.85 * attack
-				} else {
-					attack.mul_add(0.45, 0.55)
-				};
-				let mut weight = energy * gain * gain;
-				if band == 0 {
-					weight *= 1.35_f32.powi(2);
-					*bass = weight;
-				}
-				power += weight;
-				pitch = weight.mul_add(attack.mul_add(sweep, moment / energy), pitch);
-			}
-			if power > 0. {
-				*bass /= power;
-				sample.frequency = (-0.55_f32).mul_add(*bass, pitch / power);
-				sample.amplitude = power.sqrt();
-			}
+
+		// 波形只衰减音乐强度。左右交替时，两路使用互补的包络。
+		let envelope = match waveform {
+			Waveform::Direct => 1.,
+			Waveform::Sine | Waveform::Alternate => 1_f64.midpoint(sine.next()),
+			Waveform::Square => 1_f64.midpoint(square.next()),
+			Waveform::Fall => 1_f64.midpoint(saw.next()),
+			Waveform::Rise => 1_f64.midpoint(-saw.next()),
+			Waveform::Triangle => 1. - saw.next().abs(),
+			Waveform::Ripple => sine.next().powi(2),
+			Waveform::Noise => 1_f64.midpoint(noise.next()),
 		}
-		let common = samples[0].amplitude.max(samples[1].amplitude);
-		for ((sample, bass), reference) in samples.iter_mut().zip(bass_share).zip(&mut references) {
-			*reference =
-				(*reference * 0.997)
-					.max(0.06)
-					.max(if layered { sample.amplitude } else { common });
-			let level = sample.amplitude / *reference;
-			sample.amplitude = (bass.mul_add(0.3, 0.5) * level).mul_add(1. - level, level);
-		}
-		let [a, b] = samples;
+		.clamp(0., 1.) as f32;
+		let [mut a, mut b] = samples;
+		// 参照峰值缓慢回落，保留两路的相对响度。
+		reference = (reference * decay).max(0.06).max(peak_rms);
+		a.amplitude *= envelope / reference;
+		b.amplitude *= if matches!(waveform, Waveform::Alternate) {
+			1. - envelope
+		} else {
+			envelope
+		} / reference;
 		pattern.frames.push(StereoFrame { a, b });
 		pattern = std::mem::take(&mut pattern).into_relative_in(&ranges).0;
 		let frame = pattern.frames.pop().context("Missing pulse sample")?;
-		let mut samples = [(PulseInterval::MIN, 0); 2];
-		for (out, sample) in samples.iter_mut().zip([frame.a, frame.b]) {
-			let ms = (200. * 0.05_f32.powf(sample.frequency) * (100. / f32::from(density))).round()
-				as u16;
+		let mut output = [(PulseInterval::MIN, 0); 2];
+		for (out, sample) in output.iter_mut().zip([frame.a, frame.b]) {
+			// 音域映射到 5～100 Hz，密度调高时仍受设备上限约束。
+			let max_hz = PulseInterval::MIN.to_hz();
+			let hz =
+				5. * (max_hz / 5.).powf(f64::from(sample.frequency)) * f64::from(density) / 100.;
 			*out = (
-				PulseInterval::new(ms.max(PulseInterval::MIN.get()))?,
-				(100. * sample.amplitude).round() as u8,
+				PulseInterval::from_hz(hz.min(max_hz))?,
+				PulseIntensity::new((100. * sample.amplitude).round() as u8)?.get(),
 			);
 		}
-		trace!(
-			lead_hz,
-			age_us = time.elapsed().as_micros(),
-			bands_a = ?bands[0].map(|(power, _)| (power.sqrt() * 1000.).round()),
-			bands_b = ?bands[1].map(|(power, _)| (power.sqrt() * 1000.).round()),
-			bass_pct = ?bass_share.map(|v| (100. * v).round()),
-			"Audio analysis (low/mid/high RMS x1000)"
-		);
-		Ok((time, samples, peaks, rate))
+		trace!(?output, age_us = time.elapsed().as_micros(), "Audio pulses");
+		Ok((time, output, peaks, rate))
 	}))
 }

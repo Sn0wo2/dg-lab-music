@@ -10,6 +10,7 @@ use opentui::{
 	style::{Color, Span, Style},
 };
 use pulselink_pattern::PulseInterval;
+use textcanvas::TextCanvas;
 use tokio::sync::Notify;
 
 const POINTS: usize = 100;
@@ -23,7 +24,7 @@ pub(crate) struct Scope<'a> {
 	args: &'a Args,
 	buffer: BufferedWriter,
 	logs: VecDeque<String>,
-	history: VecDeque<([(u16, u8); 2], [f32; HOPS])>,
+	history: VecDeque<([u8; 2], [f32; HOPS])>,
 	tick: usize,
 	details: bool,
 	footer: String,
@@ -80,11 +81,11 @@ impl<'a> Scope<'a> {
 		peaks: [f32; HOPS],
 		rate: usize,
 	) -> anyhow::Result<()> {
-		let point = samples.map(|(interval, amp)| (interval.get(), amp));
+		let amplitudes = samples.map(|(_, amp)| amp);
 		if self.history.len() == POINTS {
 			self.history.pop_front();
 		}
-		self.history.push_back((point, peaks));
+		self.history.push_back((amplitudes, peaks));
 		self.tick = (self.tick + 1) % POINTS;
 		if rate > 0 {
 			self.rate = rate;
@@ -134,40 +135,46 @@ impl<'a> Scope<'a> {
 		if width < 2 || height < 5 {
 			return Ok(());
 		}
-		let text = Style::new().fg(PAPER);
-		let accent = text.fg(TEAL).bold();
-		let muted = text.fg(SAGE);
+
 		let details = self.details && height >= 18;
-		let logs = if details {
-			if height >= 32 { 5 } else { 3 }
-		} else {
-			0
+		let logs = match height {
+			32.. if details => 5,
+			_ if details => 3,
+			_ => 0,
 		};
-		let outputs = self.args.outputs(crate::utils::LABELS);
-		let count = self.args.output_count();
 		let audio = if details && !self.args.keys_only && height >= 21 {
 			5
 		} else {
 			0
 		};
+
+		let count = self.args.output_count();
 		let gap = usize::from(height >= 12);
 		let footer = usize::from(height >= 6);
 		let available = height - 1 - footer - logs - usize::from(details) - audio;
 		let track = (available / count - gap).min(10);
 		let margin = (available - (track + gap) * count) / 2;
+
 		let width = width
 			.saturating_sub(if width >= 40 { 6 } else { 0 })
 			.min(108);
 		let pad = " ".repeat((usize::from(cols) - width) / 2);
+
+		let text = Style::new().fg(PAPER);
+		let accent = text.fg(TEAL).bold();
+		let muted = text.fg(SAGE);
 		let mut spans = vec![
 			Span::styled(format!("{}{pad}DG-LAB    ", "\n".repeat(margin)), accent),
 			Span::styled(self.title.as_str(), text),
 		];
+
 		let pixels = width * 2;
 		let mut levels = vec![0_f32; pixels];
-
 		let end = (POINTS + self.tick) * pixels / POINTS;
-		let outputs = outputs.map(|(i, name)| (Some(i), name));
+		let outputs = self
+			.args
+			.outputs(crate::utils::LABELS)
+			.map(|(i, name)| (Some(i), name));
 		for (index, name) in std::iter::once((None, "Audio peaks")).chain(outputs) {
 			let panel = if index.is_some() { track } else { audio };
 			if panel == 0 {
@@ -179,7 +186,7 @@ impl<'a> Scope<'a> {
 				let start = POINTS + self.tick - age - 1;
 				let x0 = start * pixels / POINTS + pixels - end;
 				let x1 = ((start + 1) * pixels / POINTS + pixels - end).max(x0 + 1);
-				if let Some(&(_, v)) = index.and_then(|i| pair.get(i)) {
+				if let Some(&v) = index.and_then(|i| pair.get(i)) {
 					for level in levels.iter_mut().take(x1).skip(x0) {
 						*level = level.max(f32::from(v) / 100.);
 					}
@@ -203,16 +210,14 @@ impl<'a> Scope<'a> {
 			}
 			spans.push(Span::styled(format!("\n{pad}{name}   "), accent));
 			spans.push(Span::styled(
-				if let Some(&(period, amp)) = index.and_then(|i| point.get(i)) {
+				if let Some(&(interval, amp)) = index.and_then(|i| samples.get(i)) {
+					let period = interval.get();
 					if details {
-						format!(
-							"{amp:>3}%   {period:>3} ms   {:5.1} Hz",
-							1000. / f64::from(period)
-						)
+						format!("{amp:>3}%   {period:>3} ms   {:5.1} Hz", interval.to_hz())
 					} else if amp == 0 {
 						format!("{amp:>3}%     —")
 					} else {
-						format!("{amp:>3}%    {:5.1} Hz", 1000. / f64::from(period))
+						format!("{amp:>3}%    {:5.1} Hz", interval.to_hz())
 					}
 				} else {
 					format!("{} Hz", self.rate)
@@ -222,41 +227,22 @@ impl<'a> Scope<'a> {
 			if panel < 2 {
 				continue;
 			}
-			let top = (panel - 1) * 4 - 1;
+			let mut canvas = TextCanvas::new(width as i32, (panel - 1) as i32);
 			let mut previous = None;
-			let mut paths = Vec::with_capacity(pixels);
 			for (x, &value) in levels.iter().enumerate() {
 				let left = levels.get(x.wrapping_sub(1)).copied().unwrap_or(value);
 				let right = levels.get(x + 1).copied().unwrap_or(value);
 				let level = (value.mul_add(2., left) + right) * 0.25;
-				#[expect(clippy::cast_sign_loss)]
-				let y = top - (level.clamp(0., 1.) * top as f32).round() as usize;
-				let last = previous.replace(y).unwrap_or(y);
-				paths.push(last.min(y)..=last.max(y));
+				let y = canvas.h() - (level.clamp(0., 1.) * canvas.h() as f32).round() as i32;
+				canvas.stroke_line(x as i32, previous.replace(y).unwrap_or(y), x as i32, y);
 			}
 			let ink = match index {
 				Some(0) => TEAL,
 				Some(_) => PAPER,
 				None => SAGE,
 			};
-			for row in 0..panel - 1 {
-				let mut line = format!("\n{pad}");
-				for pair in paths.as_chunks::<2>().0 {
-					let mut dots = 0;
-					for (path, bits) in pair.iter().zip([[1, 2, 4, 64], [8, 16, 32, 128]]) {
-						for (dy, bit) in bits.into_iter().enumerate() {
-							if path.contains(&(row * 4 + dy)) {
-								dots |= bit;
-							}
-						}
-					}
-					line.push(if dots == 0 {
-						' '
-					} else {
-						char::from_u32(0x2800 + dots).unwrap_or(' ')
-					});
-				}
-				spans.push(Span::styled(line, text.fg(ink)));
+			for line in canvas.to_string().replace('\u{2800}', " ").lines() {
+				spans.push(Span::styled(format!("\n{pad}{line}"), text.fg(ink)));
 			}
 		}
 		if logs > 0 {

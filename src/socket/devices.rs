@@ -1,8 +1,10 @@
 use super::{Coyote, Session, Target};
 use crate::Args;
 use anyhow::{Context, Result, bail, ensure};
-use pulselink_protocol::socket::v4::{AppEvent, AppMessage};
-use serde_json::{Value, json};
+use pulselink_protocol::socket::v4::{
+	AppEvent, AppMessage, ClearOperate, OperationEndReason, RpcRequest,
+};
+use serde_json::Value;
 use std::{collections::HashMap, time::Instant};
 use tracing::{debug, info, warn};
 
@@ -12,7 +14,6 @@ impl Session {
 		client: &str,
 		data: Value,
 		args: &Args,
-		input_enabled: bool,
 	) -> Result<()> {
 		let Some(phone) = self.phones.get_mut(client) else {
 			return Ok(());
@@ -34,15 +35,26 @@ impl Session {
 				} else {
 					for (slot, target) in &mut phone.targets {
 						if let Some(sent) = target.pending.remove(&resp.req_id) {
+							let input_enabled = args.keyboard.is_some()
+								|| args.mouse.is_some()
+								|| !args.bind.is_empty();
 							let reason = resp
 								.result
-								.as_ref()
-								.and_then(|r| r.get("reason"))
-								.and_then(Value::as_str);
-							debug!(phone=phone.number, slot,req=%resp.req_id,?reason,elapsed_ms=sent.elapsed().as_millis(),"Playback response");
+								.and_then(|mut result| result.get_mut("reason").map(Value::take))
+								.and_then(|reason| {
+									serde_json::from_value::<OperationEndReason>(reason).ok()
+								});
+							debug!(
+								phone = phone.number,
+								slot,
+								req = %resp.req_id,
+								?reason,
+								elapsed_ms = sent.elapsed().as_millis(),
+								"Playback response"
+							);
 							ensure!(
-								reason == Some("completed")
-									|| (reason == Some("replaced")
+								reason == Some(OperationEndReason::Completed)
+									|| (reason == Some(OperationEndReason::Replaced)
 										&& (target.version == Coyote::V2 || input_enabled)),
 								"Playback stopped for slot {slot}"
 							);
@@ -126,15 +138,17 @@ impl Session {
 				?version,
 				"Available device"
 			);
-			let data = args.channel.map_or_else(
-				|| json!({"s":device.slot_id}),
-				|ch| json!({"s":device.slot_id,"c":ch as u8}),
-			);
-			let clear = json!({"t":"req","reqId":format!("stop-{}",device.slot_id),"m":"device.op.clear","data":data});
 			phone.targets.insert(
 				device.slot_id.clone(),
 				Target {
-					clear,
+					clear: RpcRequest {
+						req_id: format!("stop-{}", device.slot_id),
+						m: "device.op.clear".into(),
+						data: Some(serde_json::to_value(ClearOperate {
+							slot_id: Some(device.slot_id.clone()),
+							channel: args.channel.map(|ch| ch as u8),
+						})?),
+					},
 					version,
 					started: Instant::now(),
 					sent: false,
