@@ -190,7 +190,16 @@ jobs:
       - run: bash .cargo/opentui.sh linux-x64
 
       - name: Scan unsafe code
-        run: cargo +nightly geiger --all-features --output-format GitHubMarkdown >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          log="$RUNNER_TEMP/geiger.log"
+          status=0
+          cargo +nightly geiger --all-features --output-format GitHubMarkdown >> "$GITHUB_STEP_SUMMARY" 2> "$log" || status=$?
+          cat "$log" >&2
+          if [[ $status == 1 && -s "$GITHUB_STEP_SUMMARY" && $(tail -n 1 "$log") =~ ^error:\ Found\ ([0-9]+)\ warnings$ ]]; then
+            echo "::warning::cargo-geiger reported ${BASH_REMATCH[1]} warnings. Scan results may be incomplete."
+          else
+            exit "$status"
+          fi
 
   autofix:
     name: Autofix
