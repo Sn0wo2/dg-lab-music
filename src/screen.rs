@@ -267,7 +267,9 @@ impl<'a> Scope<'a> {
 		}
 		if footer > 0 {
 			let used = margin
-				+ 1 + audio + (track + gap) * count
+				+ 1
+				+ audio
+				+ (track + gap) * count
 				+ usize::from(details)
 				+ logs.min(self.logs.len());
 			spans.push(Span::raw("\n".repeat(height.saturating_sub(used).min(2))));
