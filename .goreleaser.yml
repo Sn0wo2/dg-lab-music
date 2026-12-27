@@ -2,44 +2,115 @@ version: 2
 project_name: dg-lab-music
 
 builds:
-  - &windows-amd64-build
-    id: windows-amd64-v2
+  - &darwin-build
+    id: darwin-arm64
     builder: rust
     command: build
     binary: dg-lab-music
+    skip: '{{ ne (envOrDefault "BUILD_PLATFORM" "linux-windows") "macos" }}'
+    targets: [aarch64-apple-darwin]
+    env:
+      - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/darwin-arm64'
     flags: [--release, --locked, --package=dg-lab-music, --bin=dg-lab-music]
+
+  - &darwin-amd64-build
+    <<: *darwin-build
+    id: darwin-amd64-v2
+    targets: [x86_64-apple-darwin]
+    env:
+      - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/darwin-x64'
+      - 'RUSTFLAGS={{ index .Env "RUSTFLAGS" }} -C target-cpu=x86-64-v2'
+
+  - <<: *darwin-amd64-build
+    id: darwin-amd64-v3
+    env:
+      - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/darwin-x64'
+      - 'RUSTFLAGS={{ index .Env "RUSTFLAGS" }} -C target-cpu=x86-64-v3'
+
+  - &linux-build
+    <<: *darwin-build
+    id: linux-arm64
+    skip: '{{ ne (envOrDefault "BUILD_PLATFORM" "linux-windows") "linux-windows" }}'
+    targets: [aarch64-unknown-linux-gnu]
+    env:
+      - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/linux-arm64'
+      - CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+      - PKG_CONFIG_ALLOW_CROSS=1
+      - PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu=/usr/lib/aarch64-linux-gnu/pkgconfig
+      - CFLAGS_aarch64_unknown_linux_gnu=-idirafter /usr/include/aarch64-linux-gnu -idirafter /usr/include
+
+  - <<: *linux-build
+    id: linux-armv7
+    targets: [armv7-unknown-linux-gnueabihf]
+    env:
+      - CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
+      - PKG_CONFIG_ALLOW_CROSS=1
+      - PKG_CONFIG_LIBDIR_armv7_unknown_linux_gnueabihf=/usr/lib/arm-linux-gnueabihf/pkgconfig
+      - CFLAGS_armv7_unknown_linux_gnueabihf=-idirafter /usr/include/arm-linux-gnueabihf -idirafter /usr/include
+
+  - &linux-amd64-build
+    <<: *linux-build
+    id: linux-amd64-v2
+    targets: [x86_64-unknown-linux-gnu]
+    env:
+      - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/linux-x64'
+      - 'RUSTFLAGS={{ index .Env "RUSTFLAGS" }} -C target-cpu=x86-64-v2'
+
+  - <<: *linux-amd64-build
+    id: linux-amd64-v3
+    env:
+      - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/linux-x64'
+      - 'RUSTFLAGS={{ index .Env "RUSTFLAGS" }} -C target-cpu=x86-64-v3'
+
+  - &windows-amd64-build
+    <<: *linux-build
+    id: windows-amd64-v2
     targets: [x86_64-pc-windows-gnu]
     env:
+      - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/windows-x64'
       - 'RUSTFLAGS={{ index .Env "RUSTFLAGS" }} -C target-cpu=x86-64-v2'
 
   - <<: *windows-amd64-build
     id: windows-amd64-v3
     env:
+      - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/windows-x64'
       - 'RUSTFLAGS={{ index .Env "RUSTFLAGS" }} -C target-cpu=x86-64-v3'
 
 archives:
   - &amd64-archive
     id: amd64-v2
-    formats: [zip]
-    ids: [windows-amd64-v2]
+    formats: [tar.zst]
+    zstd: &zstd
+      level: better
+    ids: [linux-amd64-v2, windows-amd64-v2, darwin-amd64-v2]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}_v2"
-    files:
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files: &files
       - "LICENS[E]"
       - "README.m[d]"
-      - src: target/opentui/opentui.dll
+      - src: target/opentui/{{ .Os }}-{{ if eq .Arch "amd64" }}x64{{ else }}{{ .Arch }}{{ end }}/opentui*.dll
         strip_parent: true
-      - src: target/opentui/{LICENSE*,AUTHORS*,PATENTS*,FFMPEG-SOURCE.md}
+      - src: target/opentui/{{ .Os }}-{{ if eq .Arch "amd64" }}x64{{ else }}{{ .Arch }}{{ end }}/[ALPF]*
         dst: opentui
         strip_parent: true
 
   - <<: *amd64-archive
     id: amd64-v3
-    ids: [windows-amd64-v3]
+    ids: [linux-amd64-v3, windows-amd64-v3, darwin-amd64-v3]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}_v3"
+
+  - id: arm
+    formats: [tar.zst]
+    zstd: *zstd
+    ids: [linux-arm64, linux-armv7, darwin-arm64]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ if eq .Arch \"arm\" }}armv{{ .Arm }}{{ else }}{{ .Arch }}{{ end }}"
+    files: *files
 
 scoops:
   - ids: [amd64-v2]
-    description: &description Windows system audio to DG-LAB Socket 4 music controller
+    description: &description System audio to DG-LAB Socket 4 music controller
     homepage: &homepage https://github.com/Sn0wo2/dg-lab-music
     license: Apache-2.0
     commit_author:
@@ -83,7 +154,7 @@ chocolateys:
     owners: Sn0wo2
     authors: Sn0wo2
     summary: *description
-    description: Windows system audio to DG-LAB Socket 4 music controller.
+    description: System audio to DG-LAB Socket 4 music controller.
     tags: rust cli
     release_notes: https://github.com/Sn0wo2/dg-lab-music/releases/tag/{{ .Tag }}
     api_key: '{{ if not .Prerelease }}{{ index .Env "CHOCOLATEY_API_KEY" }}{{ end }}'
@@ -123,6 +194,7 @@ changelog:
 release:
   extra_files:
     - glob: dist/*.nupkg
+    - glob: target/darwin/*.tar.zst
   prerelease: auto
   replace_existing_artifacts: true
   header: |

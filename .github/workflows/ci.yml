@@ -98,11 +98,28 @@ jobs:
       - run: cargo run --locked -- --help
 
   build:
-    name: Build Windows
+    name: Build ${{ matrix.platform }}
     needs: check
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-windows
+            os: ubuntu-24.04
+            artifacts: |
+              dist/*.tar.zst
+              dist/*.zip
+              dist/*checksums.txt
+          - platform: macos
+            os: macos-26-intel
+            artifacts: dist/*_darwin_*.tar.zst
     steps:
       - uses: actions/checkout@v7
         with:
@@ -111,10 +128,39 @@ jobs:
 
       - uses: ./.github/actions/build
         with:
+          platform: ${{ matrix.platform }}
           args: --snapshot --skip=chocolatey,scoop,winget
-          artifacts: |
-            dist/*.zip
-            dist/*checksums.txt
+          artifacts: ${{ matrix.artifacts }}
+
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends qemu-user
+
+      - name: Verify packaged executables
+        shell: bash
+        run: |
+          shopt -s nullglob
+          archives=(dist/*.tar.zst)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            [[ ${#archives[@]} == 4 ]]
+            windows=(dist/*_windows_amd64_v[23].zip)
+            [[ ${#windows[@]} == 2 ]]
+            for zip in "${windows[@]}"; do
+              unzip -Z1 "$zip" | awk '/^opentui[.]dll$/ {dll=1} /^dg-lab-music[.]exe$/ {exe=1} END {exit !(dll && exe)}'
+            done
+          else
+            [[ ${#archives[@]} == 3 ]]
+          fi
+          for archive in "${archives[@]}"; do
+            dir=$(mktemp -d)
+            zstd -dc "$archive" | tar -xf - -C "$dir"
+            case "$archive" in
+              *_linux_arm64.*) qemu-aarch64 "$dir/dg-lab-music" --help ;;
+              *_linux_armv7.*) qemu-arm "$dir/dg-lab-music" --help ;;
+              *_darwin_arm64.*) lipo "$dir/dg-lab-music" -verify_arch arm64 ;;
+              *_amd64_v2.*) "$dir/dg-lab-music" --help ;;
+              *) test -x "$dir/dg-lab-music" ;;
+            esac
+          done
 
   geiger:
     name: Unsafe code report

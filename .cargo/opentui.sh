@@ -24,8 +24,9 @@ case "$platform" in
 esac
 version=$(sed -n 's/^opentui = "=\([^"]*\)"/\1/p' Cargo.toml)
 archive="opentui-native-v$version-$platform.zip"
-mkdir -p target/opentui
-cd target/opentui
+dir=${2:-target/opentui}
+mkdir -p "$dir"
+cd "$dir"
 if ! test -f "$archive"; then
   curl -fLsS --retry 3 "https://github.com/anomalyco/opentui/releases/download/v$version/$archive" -o "$archive.tmp"
   mv "$archive.tmp" "$archive"

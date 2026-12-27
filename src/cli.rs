@@ -202,7 +202,11 @@ impl Args {
 		}
 		args.keyboard = args.keyboard.or(args.hook);
 		args.mouse = args.mouse.or(args.hook);
-		let interactive = std::io::stdout().is_terminal();
+		anyhow::ensure!(
+			!args.visual || !cfg!(target_arch = "arm"),
+			"OpenTUI is unavailable on 32-bit ARM. Use --plain"
+		);
+		let interactive = !cfg!(target_arch = "arm") && std::io::stdout().is_terminal();
 		anyhow::ensure!(
 			!args.visual || interactive,
 			"--visual needs an interactive terminal"

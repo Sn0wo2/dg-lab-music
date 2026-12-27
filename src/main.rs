@@ -2,6 +2,7 @@ mod cli;
 mod input;
 mod music;
 mod output;
+#[cfg(not(target_arch = "arm"))]
 mod screen;
 mod socket;
 mod utils;
@@ -16,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
 	let args = Args::load()?;
+	#[cfg(not(target_arch = "arm"))]
 	let buffer = args
 		.visual
 		.then(|| acta::BufferedWriter::new(utils::LOG_CAPACITY));
@@ -27,6 +29,7 @@ async fn main() -> Result<()> {
 	}) {
 		config = config.with_filter(EnvFilter::try_new(format!("off,dg_lab_music={level}"))?);
 	}
+	#[cfg(not(target_arch = "arm"))]
 	if let Some(writer) = buffer.clone() {
 		config = config.with_writers([acta::Writer::custom(writer)]);
 	}
@@ -60,6 +63,7 @@ async fn main() -> Result<()> {
 		let mut music = output::frames(
 			&args,
 			hook.as_mut().map(|(_, rx)| rx),
+			#[cfg(not(target_arch = "arm"))]
 			buffer.map(|b| screen::Scope::new(b, &args, &quit)),
 		)?;
 		if let Some(session) = &mut session {

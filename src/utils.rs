@@ -1,6 +1,7 @@
 use crate::Args;
 
 pub(crate) const LABELS: [&str; 2] = ["A", "B"];
+#[cfg(not(target_arch = "arm"))]
 pub(crate) const LOG_CAPACITY: usize = 64 * 1024;
 
 #[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq)]

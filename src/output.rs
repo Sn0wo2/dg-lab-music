@@ -54,7 +54,7 @@ impl Wave {
 pub(crate) fn frames<'a>(
 	args: &'a crate::Args,
 	triggers: Option<&'a mut crate::input::Presses>,
-	mut screen: Option<crate::screen::Scope<'a>>,
+	#[cfg(not(target_arch = "arm"))] mut screen: Option<crate::screen::Scope<'a>>,
 ) -> Result<impl Stream<Item = Result<Frame>> + Unpin + 'a> {
 	let audio = if args.keys_only {
 		futures_util::stream::pending().left_stream()
@@ -119,7 +119,7 @@ pub(crate) fn frames<'a>(
 	let mut last = Instant::now();
 	let mapped = futures_util::stream::select(clock.map(Either::Left), presses.map(Either::Right))
 		.map(move |event| {
-			let (time, mut samples, peaks, rate) = match event {
+			let (time, mut samples, _peaks, _rate) = match event {
 				Either::Left(item) => item?,
 				Either::Right((time, pulse, mouse)) => {
 					let mut points = pulse.samples(mouse, args.pulse_level);
@@ -189,8 +189,9 @@ pub(crate) fn frames<'a>(
 				amplitude = ?samples.map(|(_,amp)|amp),
 				"Output samples"
 			);
+			#[cfg(not(target_arch = "arm"))]
 			if let Some(view) = &mut screen {
-				view.update(samples, peaks, rate)?;
+				view.update(samples, _peaks, _rate)?;
 			}
 			step = (step + 1) % 4;
 			let channels = if preview_only || overlay.len() == 0 {
