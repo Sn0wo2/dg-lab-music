@@ -5,11 +5,13 @@ builds:
   - &darwin-build
     id: darwin-arm64
     builder: rust
-    command: build
+    command: zigbuild
     binary: dg-lab-music
-    skip: '{{ ne (envOrDefault "BUILD_PLATFORM" "linux-windows") "macos" }}'
+    skip: '{{ not (eq (envOrDefault "BUILD_PLATFORM" "linux-windows") "macos" "all") }}'
     targets: [aarch64-apple-darwin]
     env:
+      - &sdk 'SDKROOT={{ index .Env "MACOS_SDK" }}'
+      - MACOSX_DEPLOYMENT_TARGET=11.0
       - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/darwin-arm64'
     flags: [--release, --locked, --package=dg-lab-music, --bin=dg-lab-music]
 
@@ -18,19 +20,24 @@ builds:
     id: darwin-amd64-v2
     targets: [x86_64-apple-darwin]
     env:
+      - *sdk
+      - MACOSX_DEPLOYMENT_TARGET=10.12
       - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/darwin-x64'
       - 'RUSTFLAGS={{ index .Env "RUSTFLAGS" }} -C target-cpu=x86-64-v2'
 
   - <<: *darwin-amd64-build
     id: darwin-amd64-v3
     env:
+      - *sdk
+      - MACOSX_DEPLOYMENT_TARGET=10.12
       - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/darwin-x64'
       - 'RUSTFLAGS={{ index .Env "RUSTFLAGS" }} -C target-cpu=x86-64-v3'
 
   - &linux-build
     <<: *darwin-build
     id: linux-arm64
-    skip: '{{ ne (envOrDefault "BUILD_PLATFORM" "linux-windows") "linux-windows" }}'
+    command: build
+    skip: '{{ not (eq (envOrDefault "BUILD_PLATFORM" "linux-windows") "linux-windows" "all") }}'
     targets: [aarch64-unknown-linux-gnu]
     env:
       - 'OPENTUI_LIB_DIR={{ .Env.GITHUB_WORKSPACE }}/target/opentui/linux-arm64'
@@ -194,7 +201,6 @@ changelog:
 release:
   extra_files:
     - glob: dist/*.nupkg
-    - glob: target/darwin/*.tar.zst
   prerelease: auto
   replace_existing_artifacts: true
   header: |

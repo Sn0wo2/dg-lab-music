@@ -15,10 +15,12 @@ concurrency:
 jobs:
   check:
     name: Checks
-    runs-on: ubuntu-latest
+    runs-on: &linux ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
     outputs:
+      has_binaries: ${{ steps.metadata.outputs.has_binaries }}
+      has_library: ${{ steps.metadata.outputs.has_library }}
       autofix: ${{ steps.patch.outputs.autofix }}
     steps:
       - uses: actions/checkout@v7
@@ -45,12 +47,14 @@ jobs:
         run: |
           metadata=$(cargo metadata --no-deps --format-version 1)
           jq -r '
-            "has_features=\(any(.packages[]; .features | length > 0))"
+            "has_features=\(any(.packages[]; .features | length > 0))",
+            "has_binaries=\(any(.packages[].targets[].kind[]; . == "bin"))",
+            "has_library=\(any(.packages[].targets[].kind[]; . == "lib"))"
           ' <<< "$metadata" >> "$GITHUB_OUTPUT"
 
       - run: bash .cargo/opentui.sh linux-x64
 
-      - name: Apply Clippy and rustfmt fixes
+      - name: Apply lint fixes
         id: lint
         continue-on-error: true
         run: |
@@ -100,7 +104,8 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     needs: check
-    runs-on: ${{ matrix.os }}
+    if: needs.check.outputs.has_binaries == 'true'
+    runs-on: *linux
     permissions:
       contents: read
     env:
@@ -112,13 +117,11 @@ jobs:
       matrix:
         include:
           - platform: linux-windows
-            os: ubuntu-24.04
             artifacts: |
               dist/*.tar.zst
               dist/*.zip
               dist/*checksums.txt
           - platform: macos
-            os: macos-26-intel
             artifacts: dist/*_darwin_*.tar.zst
     steps:
       - uses: actions/checkout@v7
@@ -132,7 +135,7 @@ jobs:
           args: --snapshot --skip=chocolatey,scoop,winget
           artifacts: ${{ matrix.artifacts }}
 
-      - if: runner.os == 'Linux'
+      - if: matrix.platform == 'linux-windows'
         run: sudo apt-get install -y --no-install-recommends qemu-user
 
       - name: Verify packaged executables
@@ -140,7 +143,7 @@ jobs:
         run: |
           shopt -s nullglob
           archives=(dist/*.tar.zst)
-          if [[ "$RUNNER_OS" == Linux ]]; then
+          if [[ "${{ matrix.platform }}" == linux-windows ]]; then
             [[ ${#archives[@]} == 4 ]]
             windows=(dist/*_windows_amd64_v[23].zip)
             [[ ${#windows[@]} == 2 ]]
@@ -156,7 +159,8 @@ jobs:
             case "$archive" in
               *_linux_arm64.*) qemu-aarch64 "$dir/dg-lab-music" --help ;;
               *_linux_armv7.*) qemu-arm "$dir/dg-lab-music" --help ;;
-              *_darwin_arm64.*) lipo "$dir/dg-lab-music" -verify_arch arm64 ;;
+              *_darwin_arm64.*) file "$dir/dg-lab-music" | awk '/Mach-O.*arm64/ {ok=1} END {exit !ok}' ;;
+              *_darwin_amd64_*) file "$dir/dg-lab-music" | awk '/Mach-O.*x86_64/ {ok=1} END {exit !ok}' ;;
               *_amd64_v2.*) "$dir/dg-lab-music" --help ;;
               *) test -x "$dir/dg-lab-music" ;;
             esac
@@ -164,7 +168,7 @@ jobs:
 
   geiger:
     name: Unsafe code report
-    runs-on: ubuntu-latest
+    runs-on: *linux
     continue-on-error: true
     permissions:
       contents: read
@@ -201,13 +205,29 @@ jobs:
             exit "$status"
           fi
 
+  semver:
+    name: Semantic versioning
+    needs: check
+    if: needs.check.outputs.has_library == 'true'
+    runs-on: *linux
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+
   autofix:
     name: Autofix
     needs: check
     if: >-
       !cancelled() && needs.check.outputs.autofix != '' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-latest
+    runs-on: *linux
     permissions:
       contents: write
       pull-requests: write
